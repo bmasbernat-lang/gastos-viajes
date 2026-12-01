@@ -1,0 +1,346 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<title>Gastos de viaje</title>
+<style>
+  body { font-family: system-ui, sans-serif; margin: 0; background: #f4f6f8; color: #1d2330; }
+  header { background: #1565c0; color: #fff; padding: 14px 16px; font-weight: 600; }
+  main { padding: 16px; max-width: 560px; margin: auto; }
+  .card { background: #fff; border-radius: 12px; padding: 14px; margin-bottom: 14px; box-shadow: 0 1px 3px rgba(0,0,0,.08); }
+  input, select, button { font: inherit; padding: 10px; border-radius: 8px; border: 1px solid #cbd3dc; width: 100%; box-sizing: border-box; margin-bottom: 8px; }
+  button { background: #1565c0; color: #fff; border: none; font-weight: 600; }
+  button.sec { background: #e3ecf7; color: #1565c0; }
+  button.mini { width: auto; padding: 6px 10px; margin: 0; }
+  .row { display: flex; justify-content: space-between; align-items: center; gap: 8px; padding: 8px 0; border-bottom: 1px solid #eef1f4; }
+  .pos { color: #2e7d32; } .neg { color: #c62828; }
+  .small { font-size: 13px; color: #6b7785; }
+  .members label { display: flex; align-items: center; gap: 8px; margin-bottom: 6px; }
+  .members input[type=number] { width: 70px; margin: 0; }
+  .members input[type=checkbox] { width: auto; margin: 0; }
+</style>
+</head>
+<body>
+<header>Gastos de viaje</header>
+<main id="app">Cargando…</main>
+
+<script type="module">
+import { createClient } from 'https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2/+esm';
+
+// ====== PON AQUÍ TUS DATOS DE SUPABASE (Project Settings > API) ======
+const SUPABASE_URL = 'https://yqbvwgwhuimgyeyzraer.supabase.co';
+const SUPABASE_KEY = 'sb_publishable_8vH6w_UKAO6DZfHUkav7fQ_fkGFr_5y';
+// =====================================================================
+
+const sb = createClient(SUPABASE_URL, SUPABASE_KEY);
+const app = document.getElementById('app');
+let current = null;
+let channel = null;
+
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const fmt = n => Number(n).toFixed(2).replace('.', ',') + ' €';
+// Quién pagó y cuánto. Los gastos antiguos solo tienen payer_id, así que se usa su importe completo
+const payersOf = x => x.payers || { [x.payer_id]: Number(x.amount) };
+
+// ---------- Rutas ----------
+function route() {
+  const m = location.hash.match(/^#\/trip\/([0-9a-f-]{36})$/i);
+  m ? showTrip(m[1]) : showHome();
+}
+window.addEventListener('hashchange', route);
+
+// ---------- Inicio ----------
+function showHome() {
+  app.innerHTML = `
+    <div class="card">
+      <h3>Nuevo viaje</h3>
+      <input id="tname" placeholder="Nombre del viaje (ej. Burdeos 2027)">
+      <button id="create">Crear viaje</button>
+    </div>
+    <div class="card">
+      <h3>Entrar en un viaje</h3>
+      <input id="tlink" placeholder="Pega el enlace del viaje">
+      <button class="sec" id="join">Entrar</button>
+    </div>`;
+
+  document.getElementById('create').onclick = async () => {
+    const name = document.getElementById('tname').value.trim();
+    if (!name) return alert('Escribe un nombre');
+    const { data, error } = await sb.from('trips').insert({ name }).select().single();
+    if (error) return alert(error.message);
+    location.hash = '#/trip/' + data.id;
+  };
+
+  document.getElementById('join').onclick = () => {
+    const m = document.getElementById('tlink').value.match(/[0-9a-f-]{36}/i);
+    if (!m) return alert('Enlace no válido');
+    location.hash = '#/trip/' + m[0];
+  };
+}
+
+// ---------- Carga de datos ----------
+async function load(id) {
+  const [t, m, e] = await Promise.all([
+    sb.from('trips').select('*').eq('id', id).single(),
+    sb.from('members').select('*').eq('trip_id', id).order('created_at'),
+    sb.from('expenses').select('*').eq('trip_id', id).order('created_at', { ascending: false }),
+  ]);
+  if (t.error) { app.innerHTML = '<div class="card">Viaje no encontrado.</div>'; return; }
+  current = { trip: t.data, members: m.data, expenses: e.data };
+  render();
+}
+
+async function showTrip(id) {
+  app.innerHTML = 'Cargando…';
+  await load(id);
+  subscribe(id);
+}
+
+function subscribe(id) {
+  if (channel) sb.removeChannel(channel);
+  channel = sb.channel('trip-' + id)
+    .on('postgres_changes', { event: '*', schema: 'public', table: 'expenses', filter: `trip_id=eq.${id}` }, () => load(id))
+    .on('postgres_changes', { event: '*', schema: 'public', table: 'members', filter: `trip_id=eq.${id}` }, () => load(id))
+    .subscribe();
+}
+
+// ---------- Cálculos ----------
+function balances() {
+  const { members, expenses } = current;
+  const bal = {};
+  members.forEach(x => bal[x.id] = 0);
+  expenses.forEach(x => {
+    Object.entries(payersOf(x)).forEach(([mid, v]) => bal[mid] = (bal[mid] || 0) + Number(v));
+    Object.entries(x.shares).forEach(([mid, v]) => bal[mid] = (bal[mid] || 0) - Number(v));
+  });
+  return bal;
+}
+
+// Empareja al que más debe con el que más le deben (pocas transferencias, no siempre el mínimo absoluto)
+function settle(bal) {
+  const name = id => current.members.find(m => m.id === id)?.name ?? '?';
+  const debtors = [], creditors = [];
+  for (const [id, v] of Object.entries(bal)) {
+    const c = Math.round(v * 100) / 100;
+    if (c < -0.004) debtors.push({ id, amt: -c });
+    else if (c > 0.004) creditors.push({ id, amt: c });
+  }
+  const out = [];
+  let i = 0, j = 0;
+  while (i < debtors.length && j < creditors.length) {
+    const x = Math.min(debtors[i].amt, creditors[j].amt);
+    out.push(`${name(debtors[i].id)} paga ${fmt(x)} a ${name(creditors[j].id)}`);
+    debtors[i].amt -= x;
+    creditors[j].amt -= x;
+    if (debtors[i].amt < 0.004) i++;
+    if (creditors[j].amt < 0.004) j++;
+  }
+  return out;
+}
+
+// ---------- Pantalla del viaje ----------
+function render() {
+  const { trip, members, expenses } = current;
+  const bal = balances();
+  const name = id => members.find(m => m.id === id)?.name ?? '?';
+  const link = location.href.split('#')[0] + '#/trip/' + trip.id;
+
+  app.innerHTML = `
+    <div class="card">
+      <h2>${esc(trip.name)}</h2>
+      <div class="small">Enlace para compartir:</div>
+      <input id="link" readonly value="${esc(link)}">
+      <button class="sec" id="copylink">Copiar enlace</button>
+      <button class="sec" id="wa">Enviar por WhatsApp</button>
+    </div>
+
+    <div class="card">
+      <h3>Personas</h3>
+      ${members.map(m => `
+        <div class="row">
+          <span>${esc(m.name)}</span>
+          <span class="${bal[m.id] >= 0 ? 'pos' : 'neg'}">${bal[m.id] >= 0 ? '+' : '-'}${fmt(Math.abs(bal[m.id]))}</span>
+        </div>`).join('') || '<div class="small">Aún no hay personas</div>'}
+      <input id="mname" placeholder="Nombre de la persona">
+      <button class="sec" id="addm">Añadir persona</button>
+    </div>
+
+    <div class="card">
+      <h3>Total del grupo</h3>
+      <div class="row"><span>Gastado en total</span><b>${fmt(expenses.filter(x => !x.description.startsWith('[Pago] ')).reduce((a, x) => a + Number(x.amount), 0))}</b></div>
+    </div>
+
+    <div class="card">
+      <h3>Quién debe a quién</h3>
+      ${settle(bal).map(t => `<div class="row">${esc(t)}</div>`).join('') || '<div class="small">Todo cuadrado</div>'}
+      <h3 style="margin-top:14px">Registrar pago</h3>
+      <select id="pfrom">${members.map(m => `<option value="${m.id}">${esc(m.name)}</option>`).join('')}</select>
+      <select id="pto">${members.map(m => `<option value="${m.id}">${esc(m.name)}</option>`).join('')}</select>
+      <input id="pamt" type="number" step="0.01" min="0" placeholder="Importe €">
+      <button class="sec" id="addp">Guardar pago</button>
+    </div>
+
+    <div class="card">
+      <h3>Nuevo gasto</h3>
+      <input id="desc" placeholder="Descripción (ej. Cena)">
+      <input id="amt" type="number" step="0.01" min="0" placeholder="Importe €">
+      <div class="small">Quién pagó y cuánto (la suma debe ser el importe):</div>
+      <div class="members">
+        ${members.map(m => `
+          <label>
+            <input type="checkbox" class="ppc" data-id="${m.id}">
+            <span style="flex:1">${esc(m.name)}</span>
+            <input type="number" class="ppa" data-id="${m.id}" step="0.01" min="0" placeholder="€">
+          </label>`).join('')}
+      </div>
+      <div class="small">Quién participa (peso: 1 = igual, 2 = doble, etc.):</div>
+      <div class="members">
+        ${members.map(m => `
+          <label>
+            <input type="checkbox" class="pc" data-id="${m.id}" checked>
+            <span style="flex:1">${esc(m.name)}</span>
+            <input type="number" class="pw" data-id="${m.id}" value="1" min="0" step="0.5">
+          </label>`).join('')}
+      </div>
+      <input id="ticket" type="file" accept="image/*" capture="environment">
+      <button id="addx">Guardar gasto</button>
+    </div>
+
+    <div class="card">
+      <h3>Gastos <button class="sec mini" id="csv">Exportar CSV</button></h3>
+      ${expenses.map(x => `
+        <div class="row">
+          <div>
+            <b>${esc(x.description)}</b>
+            <div class="small">pagó: ${Object.entries(payersOf(x)).map(([id, v]) => `${esc(name(id))} ${fmt(v)}`).join(', ')} · ${new Date(x.created_at).toLocaleDateString('es-ES')}</div>
+            ${x.ticket_path ? `<button class="sec mini" data-ticket="${esc(x.ticket_path)}">Ver ticket</button>` : ''}
+          </div>
+          <button class="sec mini" data-del="${x.id}">✕</button>
+        </div>`).join('') || '<div class="small">Sin gastos todavía</div>'}
+    </div>`;
+
+  // Añadir persona
+  document.getElementById('addm').onclick = async () => {
+    const n = document.getElementById('mname').value.trim();
+    if (!n) return;
+    const { error } = await sb.from('members').insert({ trip_id: trip.id, name: n });
+    if (error) return alert(error.message);
+    load(trip.id);
+  };
+
+  // Guardar gasto
+  document.getElementById('addx').onclick = async () => {
+    const desc = document.getElementById('desc').value.trim();
+    const amount = parseFloat(document.getElementById('amt').value);
+    if (!desc || !(amount > 0)) return alert('Pon descripción e importe');
+    const payers = {};
+    document.querySelectorAll('.ppc').forEach(cb => {
+      if (!cb.checked) return;
+      const v = parseFloat(document.querySelector(`.ppa[data-id="${cb.dataset.id}"]`).value);
+      if (v > 0) payers[cb.dataset.id] = v;
+    });
+    if (!Object.keys(payers).length) return alert('Marca quién pagó y cuánto');
+    const paidTotal = Object.values(payers).reduce((a, b) => a + b, 0);
+    if (Math.abs(paidTotal - amount) > 0.009) return alert('Lo que pagan debe sumar ' + fmt(amount));
+    const payer_id = Object.keys(payers)[0];
+
+    const weights = {};
+    document.querySelectorAll('.pc').forEach(cb => {
+      if (!cb.checked) return;
+      const w = parseFloat(document.querySelector(`.pw[data-id="${cb.dataset.id}"]`).value) || 0;
+      if (w > 0) weights[cb.dataset.id] = w;
+    });
+    const totalW = Object.values(weights).reduce((a, b) => a + b, 0);
+    if (!totalW) return alert('Marca al menos una persona');
+
+    const shares = {};
+    Object.entries(weights).forEach(([id, w]) => shares[id] = Math.round(amount * w / totalW * 100) / 100);
+    // Ajusta los céntimos sobrantes en la primera persona para que sume exactamente el importe
+    const diff = Math.round((amount - Object.values(shares).reduce((a, b) => a + b, 0)) * 100) / 100;
+    const firstId = Object.keys(shares)[0];
+    shares[firstId] = Math.round((shares[firstId] + diff) * 100) / 100;
+
+    let ticket_path = null;
+    const file = document.getElementById('ticket').files[0];
+    if (file) {
+      ticket_path = `${trip.id}/${crypto.randomUUID()}-${file.name.replace(/[^\w.-]/g, '_')}`;
+      const up = await sb.storage.from('tickets').upload(ticket_path, file);
+      if (up.error) return alert(up.error.message);
+    }
+
+    const { error } = await sb.from('expenses').insert({ trip_id: trip.id, description: desc, amount, payer_id, payers, shares, ticket_path });
+    if (error) return alert(error.message);
+    load(trip.id);
+  };
+
+  // Registrar pago: un pago es un gasto de una persona a otra, sin reparto propio
+  document.getElementById('addp').onclick = async () => {
+    const from = document.getElementById('pfrom').value;
+    const to = document.getElementById('pto').value;
+    const amount = parseFloat(document.getElementById('pamt').value);
+    if (!(amount > 0)) return alert('Pon un importe');
+    if (from === to) return alert('Elige dos personas distintas');
+    const { error } = await sb.from('expenses').insert({
+      trip_id: trip.id, description: '[Pago] ' + name(from) + ' a ' + name(to),
+      amount, payer_id: from, shares: { [to]: amount }
+    });
+    if (error) return alert(error.message);
+    load(trip.id);
+  };
+
+  // Copiar enlace y enviarlo por WhatsApp
+  document.getElementById('copylink').onclick = async () => {
+    const input = document.getElementById('link');
+    try {
+      await navigator.clipboard.writeText(input.value);
+    } catch {
+      input.select();
+      document.execCommand('copy');
+    }
+    alert('Enlace copiado');
+  };
+  document.getElementById('wa').onclick = () => {
+    window.open('https://wa.me/?text=' + encodeURIComponent('Únete a nuestro viaje en Gastos de viaje: ' + link), '_blank');
+  };
+
+  // Exportar CSV
+  document.getElementById('csv').onclick = () => {
+    const rows = [['Fecha', 'Descripción', 'Importe', 'Pagó', 'Reparto']];
+    expenses.slice().reverse().forEach(x => rows.push([
+      new Date(x.created_at).toLocaleDateString('es-ES'),
+      x.description,
+      String(x.amount).replace('.', ','),
+      Object.keys(payersOf(x)).map(name).join(', '),
+      Object.entries(x.shares).map(([id, v]) => `${name(id)}: ${fmt(v)}`).join(' | ')
+    ]));
+    const csv = rows.map(r => r.map(c => `"${String(c).replace(/"/g, '""')}"`).join(';')).join('\n');
+    const url = URL.createObjectURL(new Blob(['﻿' + csv], { type: 'text/csv;charset=utf-8' }));
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = trip.name + '.csv';
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
+  // Borrar gasto
+  document.querySelectorAll('[data-del]').forEach(b => b.onclick = async () => {
+    if (!confirm('¿Borrar este gasto?')) return;
+    const { error } = await sb.from('expenses').delete().eq('id', b.dataset.del);
+    if (error) return alert(error.message);
+    load(trip.id);
+  });
+
+  // Ver ticket
+  document.querySelectorAll('[data-ticket]').forEach(b => b.onclick = async () => {
+    const { data, error } = await sb.storage.from('tickets').createSignedUrl(b.dataset.ticket, 300);
+    if (error) return alert(error.message);
+    window.open(data.signedUrl, '_blank');
+  });
+}
+
+route();
+</script>
+</body>
+</html>
